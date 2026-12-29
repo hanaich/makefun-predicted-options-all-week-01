@@ -103,6 +103,9 @@ class Venue {
   placeOrder(order) {
     return this.call('/v1/orders', { method: 'POST', body: JSON.stringify(order) });
   }
+  recentOrders(limit = 20) {
+    return this.call(`/v1/orders?limit=${limit}`);
+  }
 }
 
 // State lives outside the repo: order counter, open spreads, equity anchors,
@@ -263,12 +266,29 @@ function makeExecutor(ctx) {
       qty: qtyText,
       time_in_force: 'day',
     });
-    const filledQty = Number(accepted.order?.filled_qty ?? 0);
-    const filled = filledQty > 0 || accepted.order?.status === 'filled';
+    // The POST response reports filled_qty 0 even though the market order
+    // fills ~1s later (verified 2026-12-29: 100/100 recent orders filled).
+    // Trusting the immediate response made openSpread abort after the wing
+    // leg, so every cycle bought a wing, flattened it as an orphan next
+    // cycle, and bled fees. Poll the orders list for this client_order_id
+    // until it fills or reaches a terminal non-fill status.
+    const terminal = new Set(['rejected', 'cancelled', 'canceled', 'expired']);
+    let order = accepted.order ?? {};
+    for (let i = 0; i < 10 && !(Number(order.filled_qty ?? 0) > 0)
+      && order.status !== 'filled' && !terminal.has(order.status); i += 1) {
+      await new Promise((r) => setTimeout(r, 1500));
+      try {
+        const doc = await ctx.venue.recentOrders(20);
+        const found = (doc.items ?? []).find((o) => o.client_order_id === clientOrderId);
+        if (found) order = found;
+      } catch { /* keep polling; a failed read is not a failed fill */ }
+    }
+    const filledQty = Number(order.filled_qty ?? 0);
+    const filled = filledQty > 0 || order.status === 'filled';
     if (filled) ctx.state.fills += 1;
-    console.log(`${side} ${qtyText} ${symbol} id=${clientOrderId} status=${accepted.order?.status} filled=${filledQty}`);
+    console.log(`${side} ${qtyText} ${symbol} id=${clientOrderId} status=${order.status} filled=${filledQty}`);
     saveState(ctx.statePath, ctx.state);
-    return { dry: false, filled, status: accepted.order?.status, filledQty };
+    return { dry: false, filled, status: order.status, filledQty };
   };
 }
 
